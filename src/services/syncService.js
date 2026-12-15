@@ -45,7 +45,7 @@ class SyncService {
   async _processVideo(video, channelId) {
     const videoId = video.id;
     const durationSeconds = video.duration || 0;
-    const type = durationSeconds <= 60 ? 'short' : 'video';
+    const type = video.isShort ? 'short' : 'video';
 
     await db('videos')
       .insert({

@@ -2,6 +2,7 @@ const express = require('express');
 const router = express.Router();
 const db = require('../config/database');
 const youtube = require('../services/youtubeService');
+const syncService = require('../services/syncService');
 
 router.post('/channels', async (req, res) => {
   try {
@@ -35,7 +36,11 @@ router.post('/channels', async (req, res) => {
       })
       .returning('*');
 
-    res.status(201).json({ message: 'Channel added successfully', channel: newChannel });
+    // Start fetching this channel's videos right away (in the background),
+    // instead of waiting for the 15-minute timer.
+    syncService.syncChannel(newChannel).catch(err => console.error('[SYNC] initial sync failed:', err.message));
+
+    res.status(201).json({ message: 'Channel added successfully. Fetching its videos now - give it a few minutes.', channel: newChannel });
 
   } catch (error) {
     console.error('Error adding channel:', error);
@@ -114,6 +119,13 @@ router.get('/status', async (req, res) => {
     console.error('Error getting status:', error);
     res.status(500).json({ error: 'Failed to get status', details: error.message });
   }
+});
+
+// Manually fetch videos for all approved channels right now.
+// Open: POST /admin/sync   (runs in the background; check /admin/channels for results)
+router.post('/sync', (req, res) => {
+  syncService.syncAllChannels(10).catch(err => console.error('[SYNC] manual sync failed:', err.message));
+  res.json({ message: 'Sync started. Check /admin/channels in a few minutes.' });
 });
 
 module.exports = router;

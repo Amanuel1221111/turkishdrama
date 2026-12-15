@@ -4,6 +4,7 @@ const BIN = process.env.YTDLP_BINARY_PATH || 'yt-dlp';
 const DEFAULT_TIMEOUT = parseInt(process.env.YTDLP_TIMEOUT) || 120000;
 
 // Runs yt-dlp directly and returns its JSON output as an object.
+// If yt-dlp fails, the REAL error text from yt-dlp is passed on, so it shows up in the sync log.
 function runYtDlp(args, timeout = DEFAULT_TIMEOUT) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -11,38 +12,44 @@ function runYtDlp(args, timeout = DEFAULT_TIMEOUT) {
       ['-J', '--no-warnings', '--ignore-errors', ...args],
       { timeout, maxBuffer: 100 * 1024 * 1024 },
       (error, stdout, stderr) => {
+        let parsed = null;
         if (stdout && stdout.trim()) {
-          try {
-            return resolve(JSON.parse(stdout));
-          } catch (e) {
-            // fall through to error handling
-          }
+          try { parsed = JSON.parse(stdout); } catch (e) { parsed = null; }
         }
-        const msg = (stderr || (error && error.message) || 'yt-dlp failed').toString().trim();
-        reject(new Error(msg.slice(0, 300)));
+        if (parsed) return resolve(parsed);
+
+        const lines = (stderr || '').toString().split('\n').map(l => l.trim()).filter(Boolean);
+        const errLine = lines.reverse().find(l => l.startsWith('ERROR')) || lines[0];
+        const msg = errLine || (error && error.message) || 'yt-dlp returned nothing';
+        reject(new Error(msg.toString().slice(0, 300)));
       }
     );
   });
 }
 
 function toDate(uploadDate) {
-  if (!uploadDate || uploadDate.length !== 8) return new Date();
+  if (!uploadDate || uploadDate.length !== 8) return null;
   return new Date(`${uploadDate.slice(0, 4)}-${uploadDate.slice(4, 6)}-${uploadDate.slice(6, 8)}`);
 }
 
-function mapVideo(v, channelId) {
+// "tab" is where the video was found: videos / shorts / streams.
+// The quick listing does not include upload dates, so newest-first order is kept
+// by giving each video a date a minute older than the one before it.
+function mapVideo(v, channelId, tab, index) {
+  const realDate = toDate(v.upload_date);
   return {
     id: v.id,
     title: v.title || 'Untitled',
     description: v.description || '',
-    thumbnail: v.thumbnail || (v.thumbnails && v.thumbnails.length ? v.thumbnails[v.thumbnails.length - 1].url : '') || `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
+    thumbnail: `https://i.ytimg.com/vi/${v.id}/hqdefault.jpg`,
     duration: v.duration || 0,
     viewCount: v.view_count || 0,
     likeCount: v.like_count || 0,
     commentCount: v.comment_count || 0,
-    publishedAt: toDate(v.upload_date),
+    publishedAt: realDate || new Date(Date.now() - index * 60 * 1000),
     isLive: v.live_status === 'is_live',
     isUpcoming: v.live_status === 'is_upcoming',
+    isShort: tab === 'shorts',
     channelId: v.channel_id || channelId
   };
 }
@@ -87,25 +94,29 @@ class YouTubeService {
   }
 
   // Gets the newest regular videos, shorts and live streams for a channel.
+  // Uses the quick "flat" listing (the same kind of request that already works when adding
+  // a channel) instead of opening every single video, which YouTube blocks on cloud servers.
   async getChannelUploads(channelId, maxResults = 10) {
     const base = `https://www.youtube.com/channel/${channelId}`;
     const all = [];
-    let lastError = null;
+    const errors = [];
+    let tabsWorked = 0;
 
     for (const tab of ['videos', 'shorts', 'streams']) {
       try {
-        const info = await runYtDlp(['--playlist-end', String(maxResults), `${base}/${tab}`]);
-        for (const entry of (info.entries || [])) {
-          if (entry && entry.id) all.push(mapVideo(entry, channelId));
-        }
+        const info = await runYtDlp(['--flat-playlist', '--playlist-end', String(maxResults), `${base}/${tab}`], 90000);
+        tabsWorked++;
+        (info.entries || []).forEach((entry, index) => {
+          if (entry && entry.id) all.push(mapVideo(entry, channelId, tab, index));
+        });
       } catch (error) {
-        lastError = error;
+        errors.push(`${tab}: ${error.message}`);
         console.error(`[YT] ${tab} tab failed for ${channelId}: ${error.message}`);
       }
     }
 
-    if (all.length === 0 && lastError) {
-      throw new Error(`Failed to fetch channel uploads: ${lastError.message}`);
+    if (tabsWorked === 0) {
+      throw new Error(`Failed to fetch channel uploads - ${errors[0] || 'unknown error'}`);
     }
 
     const seen = new Set();
@@ -114,7 +125,7 @@ class YouTubeService {
 
   async getVideoDetails(videoId) {
     const info = await runYtDlp([`https://www.youtube.com/watch?v=${videoId}`], 60000);
-    return mapVideo(info, info.channel_id || '');
+    return mapVideo(info, info.channel_id || '', 'videos', 0);
   }
 }
 
