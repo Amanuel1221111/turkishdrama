@@ -51,22 +51,38 @@ router.post('/channels', async (req, res) => {
 router.patch('/channels/:id', async (req, res) => {
   try {
     const { id } = req.params;
-    const { status } = req.body;
+    const { status, subscriberCount } = req.body;
+    const changes = {};
 
-    if (!status || !['pending', 'approved', 'removed'].includes(status)) {
-      return res.status(400).json({ error: 'Valid status (pending/approved/removed) is required' });
+    if (status !== undefined) {
+      if (!['pending', 'approved', 'removed'].includes(status)) {
+        return res.status(400).json({ error: 'status must be pending, approved or removed' });
+      }
+      changes.status = status;
+    }
+
+    if (subscriberCount !== undefined) {
+      const count = parseInt(subscriberCount, 10);
+      if (!Number.isFinite(count) || count < 0) {
+        return res.status(400).json({ error: 'subscriberCount must be a number, 0 or more' });
+      }
+      changes.subscriber_count = count;
+    }
+
+    if (Object.keys(changes).length === 0) {
+      return res.status(400).json({ error: 'Send status and/or subscriberCount' });
     }
 
     const [updated] = await db('channels')
       .where('id', id)
-      .update({ status })
+      .update(changes)
       .returning('*');
 
     if (!updated) {
       return res.status(404).json({ error: 'Channel not found' });
     }
 
-    res.json({ message: 'Channel status updated', channel: updated });
+    res.json({ message: 'Channel updated', channel: updated });
 
   } catch (error) {
     console.error('Error updating channel:', error);
